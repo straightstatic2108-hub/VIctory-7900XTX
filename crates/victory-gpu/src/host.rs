@@ -951,8 +951,7 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
-        tracing::info!("host D3D12 device ready");
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -967,7 +966,11 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
-        })
+        };
+        tracing::info!("host D3D12 device ready");
+        host.mesh_shaders();
+        host.log_video_memory("at device startup");
+        Ok(host)
     }
 }
 
@@ -3625,6 +3628,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod composite;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
@@ -3904,27 +3908,30 @@ impl Host {
                 HighestShaderModel: D3D_SHADER_MODEL_6_6,
             };
             // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
+            let (options_result, model_result) = unsafe {
+                (
+                    self.device.CheckFeatureSupport(
                         D3D12_FEATURE_D3D12_OPTIONS7,
                         (&raw mut options).cast(),
                         size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
+                    ),
+                    self.device.CheckFeatureSupport(
+                        D3D12_FEATURE_SHADER_MODEL,
+                        (&raw mut model).cast(),
+                        size_of_val(&model) as u32,
+                    ),
+                )
             };
-            let mesh = ok
+            let mesh = options_result.is_ok()
+                && model_result.is_ok()
                 && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
                 && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-            tracing::info!(mesh, "host mesh shader support");
+            tracing::info!(
+                mesh,
+                mesh_shader_tier = ?options_result.map(|()| options.MeshShaderTier.0),
+                shader_model = ?model_result.map(|()| model.HighestShaderModel.0),
+                "host mesh shader support"
+            );
             mesh
         })
     }
@@ -8456,6 +8463,16 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
+/// Logs why a composed present was not drawn, the first few times (the
+/// title may present several times a frame).
+#[cfg(windows)]
+fn not_composed(what: &'static str) {
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        tracing::warn!(what, "a composed present was not drawn");
+    }
+}
+
 fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -8622,11 +8639,12 @@ impl Meter {
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
-        // Over the same frames as the counts above.
-        #[cfg(feature = "diagnostics")]
-        let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // Over the same frames as the counts above (taken here, not a
+            // frame, so a line's reasons are the ones it counts).
+            #[cfg(feature = "diagnostics")]
+            let drops = crate::pipeline::take_drops();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -8744,6 +8762,35 @@ impl Meter {
             );
             #[cfg(feature = "diagnostics")]
             {
+                // Work held back by host pipelines, at warning level: a run
+                // kept to `VICTORY_LOG=warn` still shows the frames where the
+                // title waits on pipelines (a loading screen that never ends
+                // is one), with the reasons and the card's memory then.
+                let pending = crate::pipeline::making();
+                if dropped > 0.0 || pending > 0 {
+                    let memory = crate::host::host()
+                        .and_then(|h| h.video_memory_groups())
+                        .map_or(String::new(), |[own, shared]| {
+                            format!(
+                                "the card's memory: budget {} MB, in use {} MB; the PC's shared: budget {} MB, in use {} MB; ",
+                                own[0] >> 20,
+                                own[1] >> 20,
+                                shared[0] >> 20,
+                                shared[1] >> 20
+                            )
+                        });
+                    let mut reasons = String::new();
+                    for (why, n) in drops.iter().take(4) {
+                        if !reasons.is_empty() {
+                            reasons.push_str("; ");
+                        }
+                        reasons.push_str(&format!("{:.0}/frame {why}", *n as f64 / frames));
+                    }
+                    tracing::warn!(
+                        "work held back by host pipelines over {frames:.0} frames: {dropped:.0} draws and dispatches a frame dropped, {pending} pipelines being made; {memory}{}",
+                        if reasons.is_empty() { "no drop reason counted".to_owned() } else { reasons }
+                    );
+                }
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
                 tracing::info!(
                     "what shaders wrote put into title memory per frame (VICTORY_EXACT_BACK): {:.0} pieces in {:.0} writes, {:.1} MB; {:.0} pieces joined over gaps",
@@ -8944,6 +8991,150 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// Shows the planes of a present as one picture: the first drawn over
+    /// the whole back buffer, each one after it blended over it with
+    /// premultiplied alpha, all of them scaled to the largest plane's size
+    /// ([`composite`]). Series S needs this: its 3D scene is plane 0 and
+    /// its UI plane 1, so a single plane is black in the menus or in the
+    /// world. `None` if nothing was shown (a composed frame is not probed
+    /// for black).
+    pub(crate) fn present_planes(
+        &self,
+        planes: &[(&ID3D12Resource, u32)],
+        frame: u64,
+    ) -> Option<bool> {
+        let (first, _) = *planes.first()?;
+        // SAFETY: live resources.
+        let Some(format) = swap_format(unsafe { first.GetDesc() }.Format) else {
+            tracing::warn!(
+                format = unsafe { first.GetDesc() }.Format.0,
+                "cannot present the planes' format"
+            );
+            return None;
+        };
+        let Some(pass) = composite::pass() else {
+            not_composed("the pass is not there");
+            return None;
+        };
+        // The first plane's size, not the largest: a plane without a host
+        // copy in some frames of a run would otherwise make the window's
+        // buffers be made again every frame, as the other size came round.
+        let (width, height) = {
+            let desc = unsafe { first.GetDesc() };
+            (desc.Width as u32, desc.Height)
+        };
+        if width == 0 || height == 0 {
+            not_composed("a plane has no size");
+            return None;
+        }
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if presenter.is_none() {
+            *presenter = match self.presenter(width, height, format) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no swap chain");
+                    return None;
+                }
+            };
+        }
+        let p = presenter.as_mut()?;
+        if (p.width, p.height, p.format) != (width, height, format) {
+            // Presents sent ahead hold back buffers until they have run.
+            settle_now(WHY_SYNC);
+            // SAFETY: no back buffer is held; every submission was waited for.
+            let resized = unsafe {
+                p.swap_chain
+                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+            };
+            match resized {
+                Ok(()) => {
+                    (p.width, p.height, p.format) = (width, height, format);
+                    tracing::info!(
+                        width,
+                        height,
+                        format = format.0,
+                        frame,
+                        "the swap chain's buffers were made again for another size or format"
+                    );
+                    self.log_video_memory("right after the swap chain's buffers were made again");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, width, height, "swap chain not resized");
+                    return None;
+                }
+            }
+        }
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                planes = planes.len(),
+                width,
+                height,
+                format = format.0,
+                "a present of several planes is drawn into the window as one picture"
+            )
+        });
+        let reading = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        // SAFETY: our swap chain, list and live plane textures.
+        unsafe {
+            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                return None;
+            };
+            let copy = &p.copy;
+            copy.reset();
+            let list = &copy.list;
+            let mut entering = vec![transition(
+                &back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )];
+            for (texture, state) in planes {
+                let state = D3D12_RESOURCE_STATES(*state as i32);
+                if state != reading {
+                    entering.push(transition(texture, state, reading));
+                }
+            }
+            list.ResourceBarrier(&entering);
+            let target = self.rtv(Some(&back), None);
+            composite::record(
+                &self.device,
+                list,
+                target,
+                (width, height),
+                format,
+                planes,
+                pass,
+            );
+            // The frame-rate panel is a copy into the back buffer, which a
+            // composed frame keeps as its render target: it is left out.
+            let mut leaving = vec![transition(
+                &back,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_PRESENT,
+            )];
+            for (texture, state) in planes {
+                let state = D3D12_RESOURCE_STATES(*state as i32);
+                if state != reading {
+                    leaving.push(transition(texture, reading, state));
+                }
+            }
+            list.ResourceBarrier(&leaving);
+            copy.close();
+            self.execute(&[copy]);
+            let shown = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if shown.is_err() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(result = format_args!("{shown:?}"), "a composed present was refused")
+                });
+            }
+            p.meter.frame(p.hwnd);
+        }
+        // Shown (a composed frame is not probed for black).
+        Some(false)
     }
 
     fn presenter(

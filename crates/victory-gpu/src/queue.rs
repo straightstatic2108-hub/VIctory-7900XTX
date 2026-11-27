@@ -650,7 +650,10 @@ pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    _remaining: [u8; 0x30],
 }
+const _: () = assert!(std::mem::size_of::<Plane>() == 0x48);
+
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
@@ -850,7 +853,95 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the first plane's first resource in our window.
+/// Picks a single source for the window. Diagnostics can preview an overlay
+/// plane on its own when investigating a black menu.
+#[cfg(windows)]
+fn present_plane(planes: u32) -> usize {
+    #[cfg(feature = "diagnostics")]
+    {
+        static SELECTED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let index = *SELECTED.get_or_init(|| {
+            std::env::var("VICTORY_PRESENT_PLANE")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0)
+        });
+        if index < planes {
+            return index as usize;
+        }
+    }
+    let _ = planes;
+    0
+}
+
+/// Shows a present of several planes as one picture: each plane's host
+/// copy into the window, the first opaque and the rest blended over it
+/// (series S's 3D scene on plane 0 and its UI on plane 1). Whether it
+/// showed it: with fewer than two planes that have a host copy, the caller
+/// shows the one plane it picks, as before.
+/// Whether a present of several planes is drawn as one picture
+/// (`VICTORY_COMPOSITE=0`: each present shows one plane, as before).
+#[cfg(windows)]
+fn composing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPOSITE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+fn show_planes(planes: u32, plane_parameters: *const Plane, frame: u64) -> bool {
+    /// The state the pass's pixel shaders read a plane in.
+    const READING: u32 = 0x80;
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let mut sources: Vec<(&windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> = Vec::new();
+    let mut given: Vec<(This, u32)> = Vec::new();
+    for i in 0..planes as usize {
+        // SAFETY: the title passes `planes` plane descriptions.
+        let Some(plane) = (unsafe { plane_parameters.add(i).as_ref() }) else {
+            continue;
+        };
+        if plane.count == 0 || plane.resources.is_null() {
+            continue;
+        }
+        // SAFETY: the plane lists `count` resources.
+        let resource = unsafe { *plane.resources };
+        if given.iter().any(|&(r, _)| r == resource) {
+            continue;
+        }
+        let Some(texture) = crate::resource::host_resource(resource) else {
+            continue;
+        };
+        let state = crate::resource::host_transition(resource, READING).map_or(READING, |(_, before)| before);
+        sources.push((texture, state));
+        given.push((resource, state));
+    }
+    let mut shown = false;
+    if sources.len() >= 2 {
+        match host.present_planes(&sources, frame) {
+            Some(black) => {
+                #[cfg(feature = "diagnostics")]
+                blinks(frame, given[0].0, given[0].1, Some(black));
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = black;
+                shown = true;
+            }
+            None => {
+                
+                tracing::warn!(
+                    planes = sources.len(),
+                    "the planes of this present could not be drawn together: one plane is shown"
+                );
+            }
+        }
+    }
+    for &(resource, state) in &given {
+        crate::resource::host_transition(resource, state);
+    }
+    shown
+}
+
+/// Shows one plane's first resource in our window.
 ///
 /// shortcut: one plane, no scaling or placement, the source expected in
 /// the common state.
@@ -887,6 +978,10 @@ extern "system" fn present(
     if !behind::on() {
         release_held(forces());
     }
+    #[cfg(windows)]
+    let plane_index = present_plane(planes);
+    #[cfg(not(windows))]
+    let plane_index = 0;
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
@@ -904,6 +999,8 @@ extern "system" fn present(
         let (drawn, dispatched) = (0, 0);
         tracing::info!(
             frame,
+            planes,
+            plane_index,
             draws,
             drawn,
             dispatches,
@@ -928,8 +1025,9 @@ extern "system" fn present(
     if behind::on() && !this.is_null() {
         const COPY_SOURCE: u32 = 0x800;
         let texture = if planes > 0
+            && !plane_parameters.is_null()
             // SAFETY: the title passes `planes` plane descriptions.
-            && let Some(plane) = unsafe { plane_parameters.as_ref() }
+            && let Some(plane) = unsafe { plane_parameters.add(plane_index).as_ref() }
             && plane.count > 0
             && !plane.resources.is_null()
         {
@@ -955,10 +1053,20 @@ extern "system" fn present(
         frame_ends();
         return S_OK;
     }
+    // A present of several planes (series S: the 3D scene on one, the UI on
+    // the other) is drawn into the window as one picture; one plane is
+    // copied into it as before.
     #[cfg(windows)]
-    if planes > 0
+    let composed = planes > 1
+        && !plane_parameters.is_null()
+        && composing()
+        && show_planes(planes, plane_parameters, frame);
+    #[cfg(windows)]
+    if !composed
+        && planes > 0
+        && !plane_parameters.is_null()
         // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
+        && let Some(plane) = unsafe { plane_parameters.add(plane_index).as_ref() }
         && plane.count > 0
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
